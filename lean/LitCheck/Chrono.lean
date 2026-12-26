@@ -1417,13 +1417,15 @@ def renderChronCert (c : Chron) (a : Analysis) (ns title : String) : String := I
       let vals := (r.m.softStmts.map fun i => edgesL c.stmts[i]!.edges).toArray
       L := L.push s!"def {sN} : Nat → List Edge := fun i => {if vals.isEmpty then "[]" else binTree (vals.push "[]") "i" 0 (vals.size + 1)}"
       L := L.push ""
+      let mut baseCores : List (List Nat × String) := []
       if sv.k == 0 then
         L := L.push s!"def w_{key} : Nat → Int := {potL sv.pot}"
         L := L.push s!"/-- 【{r.m.name}】全部陈述可以同时成立。 -/"
         L := L.push s!"theorem consistent_{key} : dHard {bN} w_{key} ∧ (violated {n} (dSat {sN}) w_{key}).length = 0 := ⟨by decide +kernel, by decide +kernel⟩"
       else
-        let (L1, baseCores) := emitLB L key bN sN r.p sv.lb
+        let (L1, bc) := emitLB L key bN sN r.p sv.lb
         L := L1
+        baseCores := bc
         L := L.push s!"def w_{key} : Nat → Int := {potL sv.pot}"
         if sv.lb.total == sv.k then
           L := L.push s!"/-- 【{r.m.name}】最少错误数恰为 {sv.k}。 -/"
@@ -1447,65 +1449,89 @@ def renderChronCert (c : Chron) (a : Analysis) (ns title : String) : String := I
           L := L.push s!"/-- 【{r.m.name}】每一种最优方案都放弃：{c.line r.m.softStmts[f.s]!} -/"
           L := L.push s!"theorem forced_{tag} : ∀ a, dHard {bN} a → (violated {n} (dSat {sN}) a).length = {sv.k} → dSat {sN} a {f.s} = false :="
           L := L.push s!"  forced_mblocks {n} {bN} {sN} {sv.k} {f.s} {lbArgs n tag} (by decide +kernel)"
-        -- 查询
-        for qr in r.queries do
-          let q := qr.q
-          let qt := s!"{sanitize q.id}_{key}"
-          let d := s!"a {q.y} - a {q.x}"
-          L := L.push s!"/-! 查询「{q.desc}」：值 v ⟺ {d} = v − {q.shift} -/"
-          for (v, pr) in qr.vals do
-            if !qr.covered (some v) (some v) && pr.status sv.k == 1 then
-              match pr.res with
-              | some x =>
-                let tg := s!"{qt}_v{vtag v}"
-                let exL := bandL q (some v) (some v)
-                L := L.push s!"def w_{tg} : Nat → Int := {potL x.pot}"
-                L := L.push s!"/-- 有一种最优方案取 {v}。 -/"
-                L := L.push s!"theorem att_{tg} : ∃ a, dHard {bN} a ∧ (violated {n} (dSat {sN}) a).length = {sv.k} ∧ AllHold a {exL} = true :="
-                L := L.push s!"  attained {n} {bN} {exL} {sN} {sv.k} w_{tg} (by decide +kernel) (by decide +kernel)"
-              | none => pure ()
-          let mut hyps : Array String := #[]
-          let mut ri := 0
-          for (lo, hi, pr) in qr.runs do
-            ri := ri + 1
-            let tg := s!"{qt}_r{ri}"
-            let exL := bandL q lo hi
-            let hardL := s!"({bN} ++ {exL})"
-            let p' := r.p.withHard pr.extra
-            let cert := match pr.res with
-              | some x => x.lb
-              | none => badCert (sv.k + 1)
-            L := (emitLB L tg hardL sN p' cert baseCores bN (some exL)).1
-            L := L.push s!"theorem excl_{tg} : ∀ a, dHard {bN} a → (violated {n} (dSat {sN}) a).length = {sv.k} → AllHold a {exL} = false :="
-            L := L.push s!"  excluded_mblocks {n} {bN} {exL} {sN} {sv.k} {lbArgs n tg} (by decide +kernel)"
-            let h := match lo, hi with
-              | some l, some h => s!"band_false a {q.x} {q.y} {intL (l - q.shift)} {intL (h - q.shift)} (excl_{tg} a ha hk)"
-              | none, some h => s!"single_false a {q.x} {q.y} {intL (h - q.shift)} (excl_{tg} a ha hk)"
-              | some l, none => s!"single_false a {q.y} {q.x} {intL (-(l - q.shift))} (excl_{tg} a ha hk)"
-              | none, none => ""
-            if h != "" then hyps := hyps.push h
-          -- 汇总：没被排除的格（可取或未定）
-          let mut allowed : Array String := #[]
-          let mut labels : Array String := #[]
-          if !qr.covered none (some (q.wlo - 1)) then
-            allowed := allowed.push s!"{d} ≤ {intL (q.wlo - 1 - q.shift)}"
-            labels := labels.push qr.below.label
-          for (v, _) in qr.vals do
-            if !qr.covered (some v) (some v) then
-              allowed := allowed.push s!"{d} = {intL (v - q.shift)}"
-              labels := labels.push (toString v)
-          if !qr.covered (some (q.whi + 1)) none then
-            allowed := allowed.push s!"{intL (q.whi + 1 - q.shift)} ≤ {d}"
-            labels := labels.push qr.above.label
-          if !hyps.isEmpty && !allowed.isEmpty then
-            L := L.push s!"/-- 【{r.m.name}】一切最优方案中，{q.desc} ∈ \{{", ".intercalate labels.toList}}。 -/"
-            L := L.push s!"theorem range_{qt} : ∀ a, dHard {bN} a → (violated {n} (dSat {sN}) a).length = {sv.k} → {" ∨ ".intercalate allowed.toList} := by"
-            L := L.push "  intro a ha hk"
-            let mut gi := 0
-            for h in hyps do
-              gi := gi + 1
-              L := L.push s!"  have g{gi} := {h}"
-            L := L.push "  omega"
+      -- 查询（零舍弃时也出：一切全成立的方案中某量的取值范围）
+      for qr in r.queries do
+        let q := qr.q
+        let qt := s!"{sanitize q.id}_{key}"
+        let d := s!"a {q.y} - a {q.x}"
+        L := L.push s!"/-! 查询「{q.desc}」：值 v ⟺ {d} = v − {q.shift} -/"
+        -- 可取值只为每段连续值的两端出见证；段内其余值由程序求得，不另出证书。
+        let attVs : Array Int := (qr.vals.filter (fun (v, pr) => !qr.covered (some v) (some v) && pr.status sv.k == 1 && pr.res.isSome)).map (·.1) |>.toArray
+        let mut attEnds : Array Int := #[]
+        let mut ai := 0
+        while ai < attVs.size do
+          let lo := attVs[ai]!
+          let mut aj := ai
+          while aj + 1 < attVs.size && attVs[aj + 1]! == attVs[aj]! + 1 do
+            aj := aj + 1
+          attEnds := attEnds.push lo
+          if attVs[aj]! != lo then attEnds := attEnds.push attVs[aj]!
+          ai := aj + 1
+        for (v, pr) in qr.vals do
+          if !qr.covered (some v) (some v) && pr.status sv.k == 1 && attEnds.contains v then
+            match pr.res with
+            | some x =>
+              let tg := s!"{qt}_v{vtag v}"
+              let exL := bandL q (some v) (some v)
+              L := L.push s!"def w_{tg} : Nat → Int := {potL x.pot}"
+              L := L.push s!"/-- 有一种最优方案取 {v}。 -/"
+              L := L.push s!"theorem att_{tg} : ∃ a, dHard {bN} a ∧ (violated {n} (dSat {sN}) a).length = {sv.k} ∧ AllHold a {exL} = true :="
+              L := L.push s!"  attained {n} {bN} {exL} {sN} {sv.k} w_{tg} (by decide +kernel) (by decide +kernel)"
+            | none => pure ()
+        let mut hyps : Array String := #[]
+        let mut ri := 0
+        for (lo, hi, pr) in qr.runs do
+          ri := ri + 1
+          let tg := s!"{qt}_r{ri}"
+          let exL := bandL q lo hi
+          let hardL := s!"({bN} ++ {exL})"
+          let p' := r.p.withHard pr.extra
+          let cert := match pr.res with
+            | some x => x.lb
+            | none => badCert (sv.k + 1)
+          L := (emitLB L tg hardL sN p' cert baseCores bN (some exL)).1
+          L := L.push s!"theorem excl_{tg} : ∀ a, dHard {bN} a → (violated {n} (dSat {sN}) a).length = {sv.k} → AllHold a {exL} = false :="
+          L := L.push s!"  excluded_mblocks {n} {bN} {exL} {sN} {sv.k} {lbArgs n tg} (by decide +kernel)"
+          let h := match lo, hi with
+            | some l, some h => s!"band_false a {q.x} {q.y} {intL (l - q.shift)} {intL (h - q.shift)} (excl_{tg} a ha hk)"
+            | none, some h => s!"single_false a {q.x} {q.y} {intL (h - q.shift)} (excl_{tg} a ha hk)"
+            | some l, none => s!"single_false a {q.y} {q.x} {intL (-(l - q.shift))} (excl_{tg} a ha hk)"
+            | none, none => ""
+          if h != "" then hyps := hyps.push h
+        -- 汇总：没被排除的格（可取或未定）
+        let mut allowed : Array String := #[]
+        let mut labels : Array String := #[]
+        if !qr.covered none (some (q.wlo - 1)) then
+          allowed := allowed.push s!"{d} ≤ {intL (q.wlo - 1 - q.shift)}"
+          labels := labels.push qr.below.label
+        -- 连续的未排除值合成一段区间，免得析取式过长
+        let allowVs : Array Int := ((qr.vals.filter (fun (v, _) => !qr.covered (some v) (some v))).map (·.1)).toArray
+        let mut ki := 0
+        while ki < allowVs.size do
+          let lo := allowVs[ki]!
+          let mut kj := ki
+          while kj + 1 < allowVs.size && allowVs[kj + 1]! == allowVs[kj]! + 1 do
+            kj := kj + 1
+          let hi := allowVs[kj]!
+          if hi == lo then
+            allowed := allowed.push s!"{d} = {intL (lo - q.shift)}"
+            labels := labels.push (toString lo)
+          else
+            allowed := allowed.push s!"({intL (lo - q.shift)} ≤ {d} ∧ {d} ≤ {intL (hi - q.shift)})"
+            labels := labels.push s!"{lo}–{hi}"
+          ki := kj + 1
+        if !qr.covered (some (q.whi + 1)) none then
+          allowed := allowed.push s!"{intL (q.whi + 1 - q.shift)} ≤ {d}"
+          labels := labels.push qr.above.label
+        if !hyps.isEmpty && !allowed.isEmpty then
+          L := L.push s!"/-- 【{r.m.name}】一切最优方案中，{q.desc} ∈ \{{", ".intercalate labels.toList}}。 -/"
+          L := L.push s!"theorem range_{qt} : ∀ a, dHard {bN} a → (violated {n} (dSat {sN}) a).length = {sv.k} → {" ∨ ".intercalate allowed.toList} := by"
+          L := L.push "  intro a ha hk"
+          let mut gi := 0
+          for h in hyps do
+            gi := gi + 1
+            L := L.push s!"  have g{gi} := {h}"
+          L := L.push "  omega"
       L := L.push ""
   L := L.push s!"end {ns}"
   return "\n".intercalate L.toList ++ "\n"
