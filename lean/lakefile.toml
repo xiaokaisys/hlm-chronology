@@ -1,0 +1,10 @@
+name = "litcheck"
+version = "0.1.0"
+defaultTargets = ["litcheck"]
+
+[[lean_lib]]
+name = "LitCheck"
+
+[[lean_exe]]
+name = "litcheck"
+root = "Main"
